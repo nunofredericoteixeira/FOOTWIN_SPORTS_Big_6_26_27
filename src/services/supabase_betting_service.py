@@ -341,3 +341,35 @@ def save_pending_bet(
         )
 
     _raise_for_response(response)
+
+
+def place_bet(
+    *,
+    access_token: str,
+    match_id: str,
+    selection: str,
+    stake_amount: float,
+) -> dict[str, Any]:
+    """
+    Cria ou altera a aposta através da função segura place_user_bet do Supabase.
+
+    A odd é a que está na base de dados no momento da decisão (Bet365);
+    o valor apostado sai da carteira logo, e o fecho (ganha/perdida) é
+    feito automaticamente no Supabase quando o resultado entra.
+    """
+
+    response = requests.post(
+        f"{SUPABASE_URL}/rest/v1/rpc/place_user_bet",
+        headers=_headers(access_token),
+        json={
+            "p_match_id": str(match_id),
+            "p_selection": str(selection),
+            "p_odd": None,
+            "p_stake_amount": float(stake_amount),
+        },
+        timeout=REQUEST_TIMEOUT,
+    )
+
+    _raise_for_response(response)
+
+    return dict(response.json())

@@ -101,11 +101,13 @@ from src.services.supabase_betting_service import (
     SupabaseBettingError,
     load_bankroll,
     load_user_bets,
+    place_bet,
     save_bankroll,
     save_pending_bet,
     settle_bet,
 )
 from src.services.supabase_public_matches_service import (
+    local_match_id_for,
     public_match_id_for,
     sync_sqlite_calendar_from_public_matches,
 )
@@ -3250,7 +3252,7 @@ def get_user_betting_state(
         bwin_odds_by_match = {}
 
     bets_by_match = {
-        str(row["match_id"]): {
+        local_match_id_for(row["match_id"]): {
             "id": int(row["id"]),
             "odd": (
                 float(row["odd"])
@@ -3321,57 +3323,8 @@ def get_user_betting_state(
             bet.get("status") or "PENDING"
         ).upper()
 
-        if (
-            status == "PENDING"
-            and bet.get("id") is not None
-            and odd is not None
-            and stake is not None
-            and odd > 0
-            and stake > 0
-            and match.get("actual_score")
-        ):
-            home_text, away_text = (
-                match["actual_score"].split("-", 1)
-            )
-            home_goals = int(home_text)
-            away_goals = int(away_text)
-
-            if home_goals > away_goals:
-                final_result = "1"
-            elif home_goals < away_goals:
-                final_result = "2"
-            else:
-                final_result = "X"
-
-            if final_result in bet_prudent:
-                new_status = "WON"
-                actual_return = odd * stake
-                profit_loss = (odd - 1.0) * stake
-            else:
-                new_status = "LOST"
-                actual_return = 0.0
-                profit_loss = -stake
-
-            new_balance = (
-                current_bankroll + profit_loss
-            )
-
-            settled = settle_bet(
-                user_id=user_id,
-                access_token=access_token,
-                bet_id=bet["id"],
-                status=new_status,
-                actual_return=actual_return,
-                profit_loss=profit_loss,
-                balance_after_settlement=new_balance,
-                home_goals=home_goals,
-                away_goals=away_goals,
-            )
-
-            if settled:
-                status = new_status
-                current_bankroll = new_balance
-                bankroll_changed = True
+        # O fecho das apostas (ganha/perdida/anulada) é feito no Supabase,
+        # pela função settle_bets_for_match, quando o resultado entra.
 
         if status == "WON":
             match["bet_status"] = "won"
@@ -3880,21 +3833,31 @@ def save_betting_state():
             default_stake_value=0.0,
         )
 
-        running_balance = current_balance
+        # Apostas através da função segura do Supabase (place_user_bet):
+        # só jogos que ainda não começaram; a odd é a da base de dados.
+        now_utc = datetime.now(timezone.utc)
+        bet_errors = []
 
         for bet in validated_bets:
-            save_pending_bet(
-                user_id=user_id,
-                access_token=access_token,
-                match_id=bet["match_id"],
-                selection=bet[
-                    "prudent_prediction"
-                ],
-                odd=bet["odd"],
-                stake_amount=bet["stake"],
-                balance_before=running_balance,
-                balance_after_stake=running_balance,
-            )
+            match = matches_by_id[bet["match_id"]]
+
+            if (
+                match["status"] not in ("SCHEDULED", "POSTPONED")
+                or match["sort_timestamp"] <= now_utc
+            ):
+                continue
+
+            try:
+                place_bet(
+                    access_token=access_token,
+                    match_id=public_match_id_for(bet["match_id"]),
+                    selection=bet["prudent_prediction"],
+                    stake_amount=bet["stake"],
+                )
+            except SupabaseBettingError as exc:
+                bet_errors.append(
+                    f"{match['home_team']} — {match['away_team']}: {exc}"
+                )
 
         betting_state = get_user_betting_state(
             user_id=user_id,
@@ -3912,6 +3875,17 @@ def save_betting_state():
                 ),
             }
         ), 502
+
+    if bet_errors:
+        return jsonify(
+            {
+                "ok": False,
+                "error": " | ".join(bet_errors),
+                "initial_bankroll": betting_state["initial_bankroll"],
+                "current_bankroll": betting_state["current_bankroll"],
+                "stake_mode": betting_state["stake_mode"],
+            }
+        ), 400
 
     return jsonify(
         {

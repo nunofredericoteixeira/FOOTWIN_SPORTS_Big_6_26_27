@@ -40,6 +40,7 @@ _STATUS_MAP = {
 
 _id_map_lock = threading.Lock()
 _public_id_by_local_id: dict[str, str] = {}
+_local_id_by_public_id: dict[str, str] = {}
 
 
 class SupabasePublicMatchesError(RuntimeError):
@@ -212,6 +213,8 @@ def sync_sqlite_calendar_from_public_matches(
     with _id_map_lock:
         _public_id_by_local_id.clear()
         _public_id_by_local_id.update(new_id_map)
+        _local_id_by_public_id.clear()
+        _local_id_by_public_id.update({v: k for k, v in new_id_map.items()})
 
     return {
         "public_matches": len(public_rows),
@@ -225,3 +228,10 @@ def public_match_id_for(local_match_id: str) -> str:
 
     with _id_map_lock:
         return _public_id_by_local_id.get(str(local_match_id), str(local_match_id))
+
+
+def local_match_id_for(public_match_id: str) -> str:
+    """Código local (SQLite) de um jogo de public_matches (ou o próprio, se não houver ligação)."""
+
+    with _id_map_lock:
+        return _local_id_by_public_id.get(str(public_match_id), str(public_match_id))
