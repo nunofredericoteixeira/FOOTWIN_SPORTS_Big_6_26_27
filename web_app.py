@@ -105,6 +105,10 @@ from src.services.supabase_betting_service import (
     save_pending_bet,
     settle_bet,
 )
+from src.services.supabase_public_matches_service import (
+    public_match_id_for,
+    sync_sqlite_calendar_from_public_matches,
+)
 from src.services.supabase_bwin_odds_service import (
     SupabaseBwinOddsError,
     load_bwin_odds_for_matches,
@@ -231,6 +235,20 @@ print(
     f"predictions={hydrated_prediction_runtime['predictions']} | "
     f"evaluations={hydrated_prediction_runtime['evaluations']}"
 )
+
+try:
+    calendar_sync = sync_sqlite_calendar_from_public_matches(
+        database_path=DATABASE_PATH,
+        season_label=SEASON_LABEL,
+    )
+    print(
+        "CALENDAR SYNC (public_matches) | "
+        f"public={calendar_sync['public_matches']} | "
+        f"linked={calendar_sync['linked']} | "
+        f"updated={calendar_sync['updated']}"
+    )
+except Exception as exc:
+    print(f"AVISO: sincronização do calendário falhou no arranque: {exc}")
 
 initialize_betting_tables()
 
@@ -3208,13 +3226,22 @@ def get_user_betting_state(
     )
 
     try:
-        bwin_odds_by_match = load_bwin_odds_for_matches(
+        odds_by_public_id = load_bwin_odds_for_matches(
             match_ids=[
-                str(match["match_id"])
+                public_match_id_for(match["match_id"])
                 for match in matches
             ],
             access_token=access_token,
         )
+        # As odds estão gravadas com o código de public_matches;
+        # volta a indexá-las pelo código local do jogo.
+        bwin_odds_by_match = {
+            str(match["match_id"]): odds_by_public_id[
+                public_match_id_for(match["match_id"])
+            ]
+            for match in matches
+            if public_match_id_for(match["match_id"]) in odds_by_public_id
+        }
     except SupabaseBwinOddsError as exc:
         print(
             "AVISO: não foi possível carregar odds Bwin: "
@@ -3914,7 +3941,7 @@ def assets(filename):
 # Antes corria dentro da rota "/" e, quando um site de liga não respondia,
 # o pedido excedia o limite do gunicorn (30 s) e a página dava "Internal Server Error".
 _RESULT_UPDATE_LOCK = threading.Lock()
-_RESULT_UPDATE_INTERVAL_SECONDS = 30 * 60
+_RESULT_UPDATE_INTERVAL_SECONDS = 10 * 60
 _last_result_update_started = 0.0
 
 
@@ -3923,14 +3950,23 @@ def _run_result_updates() -> None:
         return
 
     try:
+        # Horas, estados e resultados vêm de public_matches (Edge Function
+        # sync-jogos-odds, API-Football). Já não se consultam os sites das ligas.
+        try:
+            calendar_sync = sync_sqlite_calendar_from_public_matches(
+                database_path=DATABASE_PATH,
+                season_label=SEASON_LABEL,
+            )
+            print(
+                "CALENDAR SYNC (public_matches) | "
+                f"linked={calendar_sync['linked']} | "
+                f"updated={calendar_sync['updated']}"
+            )
+        except Exception as exc:
+            print(f"AVISO: sincronização do calendário falhou: {exc}")
+
         for league_id in ("POR1", "ESP1", "ENG1", "FRA1", "ITA1", "GER1"):
             try:
-                run_final_result_update(
-                    league_id=league_id,
-                    season_label=SEASON_LABEL,
-                    minutes_after_kickoff=120,
-                    database_path=DATABASE_PATH,
-                )
                 evaluation_summary = run_prediction_evaluation(
                     league_id=league_id,
                     season_label=SEASON_LABEL,
@@ -3967,7 +4003,7 @@ def _run_result_updates() -> None:
 
 
 def trigger_result_updates_in_background() -> None:
-    """Lança a atualização em segundo plano, no máximo uma vez a cada 30 minutos."""
+    """Lança a atualização em segundo plano, no máximo uma vez a cada 10 minutos."""
     global _last_result_update_started
 
     now = time.monotonic()
