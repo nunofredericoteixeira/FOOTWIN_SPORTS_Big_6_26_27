@@ -560,7 +560,9 @@ async function ligar() {
     await sb.from("telegram_subscribers").upsert({ chat_id: c.id, first_name: c.first_name ?? null, username: c.username ?? null }, { onConflict: "chat_id", ignoreDuplicates: true });
   }
   const { data } = await sb.from("telegram_subscribers").select("chat_id, first_name, username, active");
-  return { encontrados: chats.size, destinatarios: data };
+  const me = await tg("getMe", {});
+  const wh = await tg("getWebhookInfo", {});
+  return { bot: "@" + me.username, mensagens_recebidas: updates.length, webhook: wh.url ? "sim" : "não", encontrados: chats.size, destinatarios: data };
 }
 
 async function ativar(chat: number) {
