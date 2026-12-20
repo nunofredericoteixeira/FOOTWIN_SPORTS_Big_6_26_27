@@ -8,6 +8,7 @@ const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SE
 const KEY = Deno.env.get("API_FOOTBALL_KEY")!;
 const API = "https://v3.football.api-sports.io";
 let calls = 0;
+const debug: string[] = [];
 
 async function api(path: string) {
   calls++;
@@ -32,7 +33,10 @@ async function processFixtures(rows: PM[], withStats: boolean) {
       const teamOf = (apiTeamId: number) => apiTeamId === fx.teams?.home?.id ? pm.home_team_id : apiTeamId === fx.teams?.away?.id ? pm.away_team_id : null;
       const rowsOut = new Map<number, any>();
       const starters = new Set<number>();
-      for (const lu of fx.lineups ?? []) {
+      let lineupsArr = fx.lineups ?? [];
+      // antes do jogo: se o pedido geral ainda não traz o onze, pergunta diretamente pelo onze
+      if (!withStats && lineupsArr.length < 2) { lineupsArr = await api("/fixtures/lineups?fixture=" + fx.fixture.id); debug.push(`${pm.match_id}: ${lineupsArr.length} equipas com onze`); }
+      for (const lu of lineupsArr) {
         const team = teamOf(lu.team?.id); if (!team) continue;
         for (const s of lu.startXI ?? []) {
           const p = s.player; if (!p?.id) continue;
@@ -105,7 +109,7 @@ Deno.serve(async (req) => {
       const r2 = await processFixtures((done ?? []) as PM[], true);
       result = { mode, proximos: soon?.length ?? 0, onzes_guardados: r1.lineups, terminados: done?.length ?? 0, estatisticas_guardadas: r2.stats };
     }
-    return Response.json({ ...result, chamadas_api: calls });
+    return Response.json({ ...result, chamadas_api: calls, detalhe: debug.slice(0, 20) });
   } catch (e) {
     return Response.json({ error: String(e), chamadas_api: calls }, { status: 500 });
   }
