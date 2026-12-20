@@ -6,7 +6,7 @@ import os
 import sqlite3
 import time
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -107,6 +107,7 @@ from src.services.supabase_betting_service import (
     settle_bet,
 )
 from src.services.supabase_public_matches_service import (
+    load_daily_predictions,
     local_match_id_for,
     public_match_id_for,
     sync_sqlite_calendar_from_public_matches,
@@ -2384,6 +2385,67 @@ def evaluate_prediction_result(
     return "result-red"
 
 
+def apply_daily_engine_predictions(matches: list[dict], now_utc: datetime) -> None:
+    """
+    Substitui o prognóstico pelo do motor diário (por liga), quando existe.
+    O motor só escreve prognósticos antes do início de cada jogo; depois disso
+    o prognóstico fica congelado e é esse que é avaliado com o resultado.
+    """
+
+    window_start = now_utc - timedelta(days=45)
+    window_end = now_utc + timedelta(days=11)
+
+    candidates = [
+        match
+        for match in matches
+        if window_start <= match["sort_timestamp"] <= window_end
+    ]
+
+    if not candidates:
+        return
+
+    try:
+        engine = load_daily_predictions(
+            [public_match_id_for(match["match_id"]) for match in candidates]
+        )
+    except Exception as exc:
+        print(f"AVISO: não foi possível carregar os prognósticos do motor diário: {exc}")
+        return
+
+    for match in candidates:
+        row = engine.get(public_match_id_for(match["match_id"]))
+
+        if row is None:
+            continue
+
+        match["home_probability"] = float(row["p_home"])
+        match["draw_probability"] = float(row["p_draw"])
+        match["away_probability"] = float(row["p_away"])
+        match["most_likely_score"] = row["most_likely_score"]
+        match["prudent"] = prudent_prediction(
+            match["home_probability"],
+            match["draw_probability"],
+            match["away_probability"],
+            row["most_likely_score"],
+        )
+        match["model_version"] = row["model_version"]
+        match["prediction_timestamp"] = row["predicted_at"]
+        match["prediction_stage"] = "MOTOR_DIARIO"
+
+        home_goals = away_goals = None
+
+        if match.get("actual_score"):
+            home_text, away_text = match["actual_score"].split("-", 1)
+            home_goals, away_goals = int(home_text), int(away_text)
+
+        match["result_class"] = evaluate_prediction_result(
+            prudent=match["prudent"],
+            most_likely_score=match["most_likely_score"],
+            home_goals=home_goals,
+            away_goals=away_goals,
+        )
+
+
 def get_next_round_matches() -> tuple[int | None, list[dict]]:
     league_rounds = []
     matches = []
@@ -2793,6 +2855,8 @@ def get_next_round_matches() -> tuple[int | None, list[dict]]:
     now_utc = datetime.now(
         timezone.utc
     )
+
+    apply_daily_engine_predictions(matches, now_utc)
 
     matches.sort(
         key=lambda match: (

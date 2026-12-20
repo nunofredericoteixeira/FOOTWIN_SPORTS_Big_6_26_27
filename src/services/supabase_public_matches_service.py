@@ -235,3 +235,39 @@ def local_match_id_for(public_match_id: str) -> str:
 
     with _id_map_lock:
         return _local_id_by_public_id.get(str(public_match_id), str(public_match_id))
+
+
+def load_daily_predictions(public_match_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """
+    Prognósticos do motor diário (Edge Function motor-diario), por código de public_matches.
+    Cada prognóstico fica congelado a partir do início do jogo.
+    """
+
+    ids = [str(i) for i in public_match_ids if str(i).strip()]
+    result: dict[str, dict[str, Any]] = {}
+
+    for start in range(0, len(ids), 40):
+        chunk = ids[start:start + 40]
+        quoted = ",".join(f'"{i}"' for i in chunk)
+        response = requests.get(
+            f"{SUPABASE_URL}/rest/v1/daily_predictions",
+            headers=_headers(),
+            params={
+                "select": (
+                    "match_id,model_version,predicted_at,lambda_home,lambda_away,"
+                    "p_home,p_draw,p_away,most_likely_score,prudent"
+                ),
+                "match_id": f"in.({quoted})",
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+
+        if response.status_code >= 400:
+            raise SupabasePublicMatchesError(
+                f"daily_predictions HTTP {response.status_code}: {response.text[:300]}"
+            )
+
+        for row in response.json():
+            result[str(row["match_id"])] = dict(row)
+
+    return result
