@@ -4,6 +4,8 @@ import hmac
 import math
 import os
 import sqlite3
+import time
+import threading
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -3908,48 +3910,90 @@ def assets(filename):
     )
 
 
+# Atualização de resultados/avaliações FORA do pedido da página.
+# Antes corria dentro da rota "/" e, quando um site de liga não respondia,
+# o pedido excedia o limite do gunicorn (30 s) e a página dava "Internal Server Error".
+_RESULT_UPDATE_LOCK = threading.Lock()
+_RESULT_UPDATE_INTERVAL_SECONDS = 30 * 60
+_last_result_update_started = 0.0
+
+
+def _run_result_updates() -> None:
+    if not _RESULT_UPDATE_LOCK.acquire(blocking=False):
+        return
+
+    try:
+        for league_id in ("POR1", "ESP1", "ENG1", "FRA1", "ITA1", "GER1"):
+            try:
+                run_final_result_update(
+                    league_id=league_id,
+                    season_label=SEASON_LABEL,
+                    minutes_after_kickoff=120,
+                    database_path=DATABASE_PATH,
+                )
+                evaluation_summary = run_prediction_evaluation(
+                    league_id=league_id,
+                    season_label=SEASON_LABEL,
+                    database_path=DATABASE_PATH,
+                )
+
+                if evaluation_summary.inserted_evaluations > 0:
+                    synced_evaluations = (
+                        sync_league_evaluation_runtime(
+                            league_id=league_id,
+                            database_path=DATABASE_PATH,
+                        )
+                    )
+
+                    print(
+                        "EVALUATION RUNTIME SYNC | "
+                        f"league={league_id} | "
+                        f"evaluations={synced_evaluations}"
+                    )
+
+                if evaluation_summary.inserted_evaluations > 0:
+                    print(
+                        "APRENDIZAGEM AUTOMATICA PENDENTE | "
+                        f"liga={league_id} | "
+                        "não executada dentro da rota web"
+                    )
+            except Exception as exc:
+                print(
+                    "AVISO: não foi possível atualizar "
+                    f"resultados/avaliações de {league_id}: {exc}"
+                )
+    finally:
+        _RESULT_UPDATE_LOCK.release()
+
+
+def trigger_result_updates_in_background() -> None:
+    """Lança a atualização em segundo plano, no máximo uma vez a cada 30 minutos."""
+    global _last_result_update_started
+
+    now = time.monotonic()
+
+    if (
+        _last_result_update_started
+        and now - _last_result_update_started < _RESULT_UPDATE_INTERVAL_SECONDS
+    ):
+        return
+
+    if _RESULT_UPDATE_LOCK.locked():
+        return
+
+    _last_result_update_started = now
+
+    threading.Thread(
+        target=_run_result_updates,
+        name="result-updates",
+        daemon=True,
+    ).start()
+
+
 @app.route("/")
 @login_required
 def predictions():
-    for league_id in ("POR1", "ESP1", "ENG1", "FRA1", "ITA1", "GER1"):
-        try:
-            run_final_result_update(
-                league_id=league_id,
-                season_label=SEASON_LABEL,
-                minutes_after_kickoff=120,
-                database_path=DATABASE_PATH,
-            )
-            evaluation_summary = run_prediction_evaluation(
-                league_id=league_id,
-                season_label=SEASON_LABEL,
-                database_path=DATABASE_PATH,
-            )
-
-            if evaluation_summary.inserted_evaluations > 0:
-                synced_evaluations = (
-                    sync_league_evaluation_runtime(
-                        league_id=league_id,
-                        database_path=DATABASE_PATH,
-                    )
-                )
-
-                print(
-                    "EVALUATION RUNTIME SYNC | "
-                    f"league={league_id} | "
-                    f"evaluations={synced_evaluations}"
-                )
-
-            if evaluation_summary.inserted_evaluations > 0:
-                print(
-                    "APRENDIZAGEM AUTOMATICA PENDENTE | "
-                    f"liga={league_id} | "
-                    "não executada dentro da rota web"
-                )
-        except Exception as exc:
-            print(
-                "AVISO: não foi possível atualizar "
-                f"resultados/avaliações de {league_id}: {exc}"
-            )
+    trigger_result_updates_in_background()
 
     round_number, matches = get_next_round_matches()
 
