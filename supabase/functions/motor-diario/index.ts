@@ -535,10 +535,105 @@ async function runFinal() {
   return { finais: out.length, jogos: out };
 }
 
+
+// ===================== Alertas no Telegram =====================
+const TOKEN = Deno.env.get("TELEGRAM_BOT_TOKEN") ?? "";
+const TG = `https://api.telegram.org/bot${TOKEN}`;
+
+const LIGAS_TG: Record<string, string> = { POR1: "🇵🇹 Portugal", ENG1: "🏴 Inglaterra", ESP1: "🇪🇸 Espanha", FRA1: "🇫🇷 França", ITA1: "🇮🇹 Itália", GER1: "🇩🇪 Alemanha" };
+const nome = (teamId: string) => teamId.replace(/^[A-Z]{3}\d_/, "").split("_").map((w) => w.charAt(0) + w.slice(1).toLowerCase()).join(" ");
+const pct = (x: number) => `${Math.round(x * 100)}%`;
+const num = (x: number) => x.toFixed(2).replace(".", ",");
+
+async function tg(method: string, body: Record<string, unknown>) {
+  const r = await fetch(`${TG}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (!j.ok) throw new Error(`Telegram ${method}: ${j.description ?? r.status}`);
+  return j.result;
+}
+
+async function ligar() {
+  const updates = await tg("getUpdates", { allowed_updates: ["message"] });
+  const chats = new Map<number, any>();
+  for (const u of updates) { const c = u.message?.chat; if (c?.type === "private") chats.set(c.id, c); }
+  for (const c of chats.values()) {
+    await sb.from("telegram_subscribers").upsert({ chat_id: c.id, first_name: c.first_name ?? null, username: c.username ?? null }, { onConflict: "chat_id", ignoreDuplicates: true });
+  }
+  const { data } = await sb.from("telegram_subscribers").select("chat_id, first_name, username, active");
+  return { encontrados: chats.size, destinatarios: data };
+}
+
+async function ativar(chat: number) {
+  const { error } = await sb.from("telegram_subscribers").update({ active: true }).eq("chat_id", chat);
+  if (error) throw new Error(error.message);
+  await tg("sendMessage", { chat_id: chat, text: "✅ Alertas FOOTWIN ativados.\nVais receber aqui o prognóstico final de cada jogo cerca de 1 hora antes do início, com o onze confirmado e a odd desse momento." });
+  return { ativado: chat };
+}
+
+function mensagem(d: any, m: any, o: any) {
+  const ko = new Date(m.kickoff_at).toLocaleTimeString("pt-PT", { timeZone: "Europe/Lisbon", hour: "2-digit", minute: "2-digit" });
+  const casa = nome(m.home_team_id), fora = nome(m.away_team_id);
+  const sel: string = d.prudent;
+  const prob: Record<string, number> = { "1": d.p_home, "X": d.p_draw, "2": d.p_away };
+  const pSel = [...sel].reduce((s, c) => s + (prob[c] ?? 0), 0);
+  const oddKey: Record<string, string> = { "1": "odd_1", "X": "odd_x", "2": "odd_2", "1X": "odd_1x", "X2": "odd_x2", "12": "odd_12" };
+  const odd = o ? Number(o[oddKey[sel]]) : NaN;
+  const desc: Record<string, string> = { "1": `vitória do ${casa}`, "X": "empate", "2": `vitória do ${fora}`, "1X": `${casa} ou empate`, "X2": `empate ou ${fora}`, "12": "não há empate" };
+  const linhas = [
+    `${LIGAS_TG[d.league_id] ?? d.league_id} · ${ko}`,
+    `⚽ ${casa} – ${fora}`,
+    d.lineup_based ? "Onze confirmado ✅" : "Onze ainda não conhecido ⏳",
+    "",
+    `Prognóstico: ${sel} (${desc[sel] ?? sel})`,
+    `Probabilidades: 1 ${pct(d.p_home)} · X ${pct(d.p_draw)} · 2 ${pct(d.p_away)}`,
+  ];
+  if (odd > 1) {
+    const valor = pSel * odd - 1;
+    linhas.push(`Odd Bet365 agora: ${num(odd)}`);
+    linhas.push(valor >= 0 ? `Valor: +${Math.round(valor * 100)}% (a odd paga mais do que o modelo acha justo)` : `Valor: −${Math.round(-valor * 100)}% (a odd paga menos do que o modelo acha justo)`);
+    linhas.push(sel.length === 1 ? `Aposta simples: 1 € → retorno ${num(odd)} € se acertar` : "Aposta dupla (fora da regra só simples)");
+  } else {
+    linhas.push("Odd ainda não disponível.");
+  }
+  return linhas.join("\n");
+}
+
+async function enviar() {
+  const { data: subs } = await sb.from("telegram_subscribers").select("chat_id").eq("active", true);
+  if (!subs?.length) return { enviados: 0, motivo: "sem destinatários ativos" };
+  const { data: preds, error } = await sb.from("daily_predictions").select("*")
+    .not("final_at", "is", null).is("alert_sent_at", null).gte("final_at", new Date(Date.now() - 2 * 3600e3).toISOString());
+  if (error) throw new Error(error.message);
+  let enviados = 0;
+  for (const d of preds ?? []) {
+    const { data: m } = await sb.from("public_matches").select("match_id, kickoff_at, home_team_id, away_team_id").eq("match_id", d.match_id).single();
+    if (!m || new Date(m.kickoff_at).getTime() < Date.now()) { await sb.from("daily_predictions").update({ alert_sent_at: new Date().toISOString() }).eq("match_id", d.match_id); continue; }
+    const { data: o } = await sb.from("match_bwin_odds").select("*").eq("match_id", d.match_id).maybeSingle();
+    const text = mensagem(d, m, o);
+    for (const s of subs) { await tg("sendMessage", { chat_id: s.chat_id, text }); }
+    await sb.from("daily_predictions").update({ alert_sent_at: new Date().toISOString() }).eq("match_id", d.match_id);
+    enviados++;
+  }
+  return { enviados };
+}
+
+
 Deno.serve(async (req) => {
   const url = new URL(req.url);
-  if (url.searchParams.get("mode") === "final") {
-    try { return Response.json(await runFinal()); } catch (e) { return Response.json({ error: String(e) }, { status: 500 }); }
+  const mode = url.searchParams.get("mode");
+  if (mode === "final") {
+    try {
+      const fin = await runFinal();
+      let alertas: any = null;
+      try { alertas = TOKEN ? await enviar() : { enviados: 0, motivo: "sem TELEGRAM_BOT_TOKEN" }; } catch (e) { alertas = { error: String(e).replace(TOKEN, "***") }; }
+      return Response.json({ ...fin, alertas });
+    } catch (e) { return Response.json({ error: String(e) }, { status: 500 }); }
+  }
+  if (mode === "ligar" || mode === "ativar") {
+    try {
+      if (!TOKEN) throw new Error("Falta o segredo TELEGRAM_BOT_TOKEN");
+      return Response.json(mode === "ligar" ? await ligar() : await ativar(Number(url.searchParams.get("chat"))));
+    } catch (e) { return Response.json({ error: String(e).replace(TOKEN, "***") }, { status: 500 }); }
   }
   const league = (url.searchParams.get("league") ?? "").toUpperCase();
   if (!LEAGUES.includes(league)) {
