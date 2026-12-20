@@ -204,38 +204,45 @@ def load_bwin_odds_for_matches(
     if not cleaned_ids:
         return {}
 
-    quoted = ",".join(
-        f'"{match_id}"'
-        for match_id in cleaned_ids
-    )
+    # Pedidos em blocos: uma lista grande de códigos num só pedido
+    # ultrapassa o tamanho máximo aceite pelo Supabase.
+    result: dict[str, dict[str, Any]] = {}
 
-    response = requests.get(
-        (
-            f"{SUPABASE_URL}/rest/v1/"
-            "match_bwin_odds"
-        ),
-        headers=_user_headers(
-            access_token
-        ),
-        params={
-            "select": (
-                "match_id,league_id,event_date,"
-                "source,bookmaker,tipsterarea_id,"
-                "canonical_url,odd_1,odd_x,odd_2,"
-                "odd_1x,odd_12,odd_x2,"
-                "fetched_at,updated_at"
+    for start in range(0, len(cleaned_ids), 40):
+        chunk = cleaned_ids[start:start + 40]
+
+        quoted = ",".join(
+            f'"{match_id}"'
+            for match_id in chunk
+        )
+
+        response = requests.get(
+            (
+                f"{SUPABASE_URL}/rest/v1/"
+                "match_bwin_odds"
             ),
-            "match_id": f"in.({quoted})",
-        },
-        timeout=REQUEST_TIMEOUT,
-    )
+            headers=_user_headers(
+                access_token
+            ),
+            params={
+                "select": (
+                    "match_id,league_id,event_date,"
+                    "source,bookmaker,tipsterarea_id,"
+                    "canonical_url,odd_1,odd_x,odd_2,"
+                    "odd_1x,odd_12,odd_x2,"
+                    "fetched_at,updated_at"
+                ),
+                "match_id": f"in.({quoted})",
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
 
-    _raise_for_response(response)
+        _raise_for_response(response)
 
-    return {
-        str(row["match_id"]): dict(row)
-        for row in response.json()
-    }
+        for row in response.json():
+            result[str(row["match_id"])] = dict(row)
+
+    return result
 
 
 def save_bwin_odds(
