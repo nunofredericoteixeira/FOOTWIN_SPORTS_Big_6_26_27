@@ -552,23 +552,43 @@ async function tg(method: string, body: Record<string, unknown>) {
   return j.result;
 }
 
+// Quem escreve /start (ou qualquer mensagem) ao bot fica logo ativo e recebe boas-vindas; /stop desliga.
+// Cada mensagem do Telegram é tratada uma só vez (guarda-se a última lida em telegram_state).
+const BOAS_VINDAS = "✅ Alertas FOOTWIN ativados.\nVais receber aqui o prognóstico final de cada jogo cerca de 1 hora antes do início, com o onze confirmado e a odd desse momento.\nPara deixar de receber, escreve /stop.";
 async function ligar() {
-  const updates = await tg("getUpdates", { allowed_updates: ["message"] });
-  const chats = new Map<number, any>();
-  for (const u of updates) { const c = u.message?.chat; if (c?.type === "private") chats.set(c.id, c); }
-  for (const c of chats.values()) {
-    await sb.from("telegram_subscribers").upsert({ chat_id: c.id, first_name: c.first_name ?? null, username: c.username ?? null }, { onConflict: "chat_id", ignoreDuplicates: true });
+  const { data: st } = await sb.from("telegram_state").select("last_update_id").eq("id", 1).maybeSingle();
+  let last = Number(st?.last_update_id ?? 0);
+  const updates = await tg("getUpdates", { offset: last ? last + 1 : undefined, allowed_updates: ["message"] });
+  let novos = 0, saidas = 0;
+  for (const u of updates) {
+    last = Math.max(last, u.update_id);
+    const msg = u.message, c = msg?.chat;
+    if (!c || c.type !== "private") continue;
+    const txt = String(msg.text ?? "").trim().toLowerCase();
+    const { data: ex } = await sb.from("telegram_subscribers").select("active").eq("chat_id", c.id).maybeSingle();
+    if (txt.startsWith("/stop")) {
+      if (ex?.active) {
+        await sb.from("telegram_subscribers").update({ active: false }).eq("chat_id", c.id);
+        await tg("sendMessage", { chat_id: c.id, text: "Alertas desligados. Para voltar a receber, escreve /start." });
+        saidas++;
+      }
+      continue;
+    }
+    if (!ex?.active) {
+      await sb.from("telegram_subscribers").upsert({ chat_id: c.id, first_name: c.first_name ?? null, username: c.username ?? null, active: true }, { onConflict: "chat_id" });
+      await tg("sendMessage", { chat_id: c.id, text: BOAS_VINDAS });
+      novos++;
+    }
   }
-  const { data } = await sb.from("telegram_subscribers").select("chat_id, first_name, username, active");
-  const me = await tg("getMe", {});
-  const wh = await tg("getWebhookInfo", {});
-  return { bot: "@" + me.username, mensagens_recebidas: updates.length, webhook: wh.url ? "sim" : "não", encontrados: chats.size, destinatarios: data };
+  if (updates.length) await sb.from("telegram_state").upsert({ id: 1, last_update_id: last });
+  const { count } = await sb.from("telegram_subscribers").select("chat_id", { count: "exact", head: true }).eq("active", true);
+  return { novos, saidas, ativos: count };
 }
 
 async function ativar(chat: number) {
   const { error } = await sb.from("telegram_subscribers").update({ active: true }).eq("chat_id", chat);
   if (error) throw new Error(error.message);
-  await tg("sendMessage", { chat_id: chat, text: "✅ Alertas FOOTWIN ativados.\nVais receber aqui o prognóstico final de cada jogo cerca de 1 hora antes do início, com o onze confirmado e a odd desse momento." });
+  await tg("sendMessage", { chat_id: chat, text: BOAS_VINDAS });
   return { ativado: chat };
 }
 
@@ -627,7 +647,7 @@ Deno.serve(async (req) => {
     try {
       const fin = await runFinal();
       let alertas: any = null;
-      try { alertas = TOKEN ? await enviar() : { enviados: 0, motivo: "sem TELEGRAM_BOT_TOKEN" }; } catch (e) { alertas = { error: String(e).replace(TOKEN, "***") }; }
+      try { alertas = TOKEN ? { ...(await ligar()), ...(await enviar()) } : { enviados: 0, motivo: "sem TELEGRAM_BOT_TOKEN" }; } catch (e) { alertas = { error: String(e).replace(TOKEN, "***") }; }
       return Response.json({ ...fin, alertas });
     } catch (e) { return Response.json({ error: String(e) }, { status: 500 }); }
   }
